@@ -1046,11 +1046,22 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="voxweft serve")
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", "3100")))
     ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--ssl-certfile",
+                    default=os.environ.get("VOXWEFT_SSL_CERT") or None)
+    ap.add_argument("--ssl-keyfile",
+                    default=os.environ.get("VOXWEFT_SSL_KEY") or None)
     args = ap.parse_args(argv)
     log.info("voxweft runtime on ws://%s:%d/ws/voice/v2 (backend=%s, bridge=%s, LLM=%s)",
              args.host, args.port, "ax8860" if AX_BACKEND else "mlx",
              BRIDGE_URL, LLM_DIR or "<none: NLLB fallback>")
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    ssl_kwargs = {}
+    if args.ssl_certfile and args.ssl_keyfile:
+        ssl_kwargs = {
+            "ssl_certfile": args.ssl_certfile,
+            "ssl_keyfile": args.ssl_keyfile,
+        }
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info",
+                **ssl_kwargs)
 
 
 if __name__ == "__main__":

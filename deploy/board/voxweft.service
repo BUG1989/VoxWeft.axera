@@ -1,0 +1,21 @@
+[Unit]
+Description=VoxWeft AX8860 realtime interpreter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=voxweft
+Group=voxweft
+WorkingDirectory=/opt/voxweft
+EnvironmentFile=/etc/voxweft/voxweft.env
+Environment=PYTHONPATH=/opt/voxweft
+Environment=PYTHON=/opt/voxweft/venv/bin/python
+ExecStart=/opt/voxweft/scripts/run_ax8860.sh
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -24,7 +24,7 @@ app/.build/
 app/*.app
 voxweft-ax-resource-monitor*.csv
 voxweft-ax-stress-*.csv
-.env.ax.local
+.env.ax.local*
 .certs/
 docs-internal/
 # design candidates are large and unpicked; only <lang>_<role>.wav + voices.json ship
