@@ -1,0 +1,10 @@
+include README.md
+include LICENSE
+include NOTICE
+include requirements-ax.txt
+include requirements-dev.txt
+include pyproject.toml
+include voxweft.db
+recursive-include deploy *
+recursive-include samples/voices *.wav *.json
+recursive-include docs *.md

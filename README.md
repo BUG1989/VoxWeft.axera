@@ -2,6 +2,8 @@
 
 **AX8860 上的实时语音同传工作台。**
 
+[![CI](https://github.com/BUG1989/VoxWeft.axera/actions/workflows/ci.yml/badge.svg)](https://github.com/BUG1989/VoxWeft.axera/actions/workflows/ci.yml)
+
 VoxWeft AXERA 把麦克风或本地音频实时切成语音段，依次完成：
 
 ```text

@@ -5,4 +5,3 @@ soundfile
 requests
 websockets
 scipy
-pytest

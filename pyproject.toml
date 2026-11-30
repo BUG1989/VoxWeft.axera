@@ -3,10 +3,19 @@ name = "voxweft"
 version = "0.1.0"
 description = "Realtime simultaneous interpretation on AX8860 with Qwen3-ASR, HY-MT2, and VoxCPM2 through llama.cpp"
 readme = "README.md"
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.10"
 authors = [{name = "VoxWeft contributors"}]
 keywords = ["ax8860", "axera", "llama.cpp", "simultaneous-interpretation", "qwen3-asr", "voxcpm2", "voice-clone"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: POSIX :: Linux",
+]
 dependencies = [
     "numpy",
     "soundfile",
@@ -47,11 +56,11 @@ dev = ["pytest"]
 voxweft = "voxweft.cli:main"
 
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["voxweft*"]
 
 [tool.setuptools.package-data]
-"voxweft.runtime" = ["glossary.json"]
+"voxweft.runtime" = ["glossary.json", "ax_web.html"]
