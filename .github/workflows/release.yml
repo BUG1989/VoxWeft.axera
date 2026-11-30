@@ -49,5 +49,5 @@ jobs:
         with:
           name: "VoxWeft AXERA ${{ github.ref_name }}"
           generate_release_notes: true
-          prerelease: true
+          prerelease: ${{ contains(github.ref_name, 'preview') || contains(github.ref_name, 'rc') }}
           files: dist/*
