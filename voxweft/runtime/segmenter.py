@@ -26,6 +26,7 @@ SmartTurn 不可用或判定异常时，**退化为纯静音判据**（即当前
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import logging
 import time
 from typing import Callable, Optional
@@ -139,11 +140,11 @@ class IncrementalSegmenter:
 
         self._buf: list[np.ndarray] = []
         # 上一段太短、被退回来等着搭下一班车的音频。见 _commit 的短段分支。
-        self._carry: list[np.ndarray] = []
+        self._carry: deque[np.ndarray] = deque()
         self._carry_speech = 0
         # 滚动语音环——只装最近 turn_window_s 秒的**语音**帧，喂 SmartTurn 用。
         # 与 _buf 解耦：_buf 送 ASR（要完整段），语音环喂韵律判定（只看句尾）。
-        self._speech_ring: list[np.ndarray] = []
+        self._speech_ring: deque[np.ndarray] = deque()
         self._sil_run = 0
         self._speech_samples = 0     # 本段内非静音样本数（用于 min_seg 判定）
         self._in_speech = False
@@ -217,7 +218,7 @@ class IncrementalSegmenter:
             return
         total = sum(len(f) for f in self._speech_ring)
         while len(self._speech_ring) > 1 and total - len(self._speech_ring[0]) >= limit:
-            total -= len(self._speech_ring.pop(0))
+            total -= len(self._speech_ring.popleft())
 
     def _turn_check_pending(self) -> bool:
         return (self._pending_turn_check is not None
@@ -398,8 +399,8 @@ class IncrementalSegmenter:
             return
 
         if self._carry:
-            buf = self._carry + buf
-            self._carry = []
+            buf = list(self._carry) + buf
+            self._carry = deque()
             self._carry_speech = 0
 
         audio = np.concatenate(buf)
@@ -430,7 +431,7 @@ class IncrementalSegmenter:
         """
         total = sum(len(f) for f in self._carry)
         while len(self._carry) > 1 and total > self._max_carry_samples:
-            total -= len(self._carry.pop(0))
+            total -= len(self._carry.popleft())
         self._carry_speech = sum(
             len(f) for f in self._carry
             if len(f) and float(np.sqrt(np.mean(f ** 2))) > self._sil_thresh)
@@ -439,7 +440,7 @@ class IncrementalSegmenter:
         self._sil_run = 0
         self._in_speech = False
         self._speech_samples = 0
-        self._speech_ring = []
+        self._speech_ring = deque()
 
     # ── 收尾 ────────────────────────────────────────────────────────────────
 
@@ -462,28 +463,32 @@ class IncrementalSegmenter:
                     self._commit("flush")
                 else:
                     self._buf = []
-                    self._carry = []
+                    self._carry = deque()
                     self._carry_speech = 0
                     self._reset_run()
         elif self._carry_speech / SR >= 0.25:
             # 缓冲空了但顺延里还压着话——最后一句就是那句「太短」的。
             # 不在这儿冲出来，它就永远等不到下一班车了。
-            self._buf = self._carry
-            self._carry = []
+            self._buf = list(self._carry)
+            self._carry = deque()
             self._speech_samples = self._carry_speech
             self._carry_speech = 0
             self._commit("flush")
         else:
-            self._carry = []
+            self._carry = deque()
             self._carry_speech = 0
 
     def reset(self) -> None:
         self._cancel_turn_check()
         self._buf = []
-        self._carry = []
+        self._carry = deque()
         self._carry_speech = 0
-        self._speech_ring = []
+        self._speech_ring = deque()
         self._reset_run()
+
+    def close(self) -> None:
+        self._dead = True
+        self.reset()
 
     @property
     def buffered_s(self) -> float:

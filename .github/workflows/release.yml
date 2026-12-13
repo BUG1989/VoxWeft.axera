@@ -37,10 +37,18 @@ jobs:
           python -m build
           tar -czf "dist/voxweft-axera-board-${GITHUB_REF_NAME}.tar.gz" \
             --exclude=.git \
+            --exclude=.github \
             --exclude=.venv-ax \
             --exclude=.certs \
             --exclude=.env.ax.local \
+            --exclude=.pytest_cache \
+            --exclude=__pycache__ \
+            --exclude="*.egg-info" \
             --exclude=dist \
+            --exclude=docs-internal \
+            --exclude=app \
+            --exclude=bench \
+            --exclude=tests \
             --exclude="*.csv" \
             .
 

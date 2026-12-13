@@ -12,15 +12,19 @@ if [[ ${EUID} -ne 0 ]]; then
   exit 1
 fi
 
+DEBIAN_FRONTEND=noninteractive apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y libsndfile1 python3-venv
 
 mkdir -p "${APP_DIR}" "${CONFIG_DIR}" /var/lib/voxweft /var/log/voxweft
 if ! id voxweft >/dev/null 2>&1; then
   useradd --system --home "${APP_DIR}" --shell /usr/sbin/nologin voxweft
 fi
-cp -a "${SOURCE_DIR}/voxweft" "${SOURCE_DIR}/samples" "${SOURCE_DIR}/voxweft.db" \
+cp -a "${SOURCE_DIR}/voxweft" "${SOURCE_DIR}/samples" \
   "${SOURCE_DIR}/requirements-ax.txt" "${SOURCE_DIR}/pyproject.toml" \
   "${SOURCE_DIR}/scripts" "${APP_DIR}/"
+if [[ ! -f "${APP_DIR}/voxweft.db" && -f "${SOURCE_DIR}/voxweft.db" ]]; then
+  cp -a "${SOURCE_DIR}/voxweft.db" "${APP_DIR}/voxweft.db"
+fi
 chown -R voxweft:voxweft "${APP_DIR}" /var/lib/voxweft /var/log/voxweft
 
 if [[ ! -x "${APP_DIR}/venv/bin/python" ]]; then
@@ -40,4 +44,5 @@ install -m 644 "${SERVICE_SRC}" /etc/systemd/system/voxweft.service
 
 systemctl daemon-reload
 systemctl enable --now voxweft.service
+systemctl restart voxweft.service
 echo "VoxWeft installed in ${APP_DIR}; config: ${CONFIG_DIR}/voxweft.env"

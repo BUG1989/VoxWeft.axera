@@ -127,7 +127,10 @@ class Orchestrator:
         self._tasks: set[asyncio.Task] = set()
         self._side_tasks: set[asyncio.Task] = set()
         self._dead = False
-        self._loop = asyncio.get_event_loop()
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = asyncio.get_event_loop()
 
         # 同一时刻只允许一路在合成。
         #
@@ -191,15 +194,32 @@ class Orchestrator:
 
     async def aclose(self) -> None:
         self._dead = True
+        self._gen += 1
         self._cancel.set()
-        for t in list(self._tasks):
+        if hasattr(self.segmenter, "close"):
+            self.segmenter.close()
+        else:
+            self.segmenter.reset()
+        self._drain_queue()
+        side_tasks = list(self._side_tasks)
+        for t in side_tasks:
+            if not t.done():
+                t.cancel()
+        tasks = list(self._tasks)
+        for t in tasks:
             if not t.done():
                 t.cancel()
         self._seg_queue.put_nowait(None)   # 唤醒 worker 退出
-        try:
-            await asyncio.wait_for(asyncio.shield(self._worker), timeout=1.0)
-        except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
-            pass
+        pending = [t for t in (*side_tasks, self._worker) if not t.done()]
+        if pending:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True),
+                    timeout=1.5,
+                )
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                pass
+        self._side_tasks.clear()
         self._tasks.clear()
 
     # ── 输入 ────────────────────────────────────────────────────────────────
@@ -494,6 +514,13 @@ class Orchestrator:
         stop_flag = threading.Event()
         holder: dict = {}          # the live bridge iterator, for abort() from the consumer
 
+        def _put_safe(item):
+            if not self._loop.is_closed():
+                try:
+                    self._loop.call_soon_threadsafe(aq.put_nowait, item)
+                except RuntimeError:
+                    pass
+
         def _producer():
             t0 = time.perf_counter()
             first = None
@@ -509,17 +536,16 @@ class Orchestrator:
                 holder["it"] = it
                 for chunk in it:
                     if stop_flag.is_set():
-                        close = getattr(it, "close", None)
-                        if close:
-                            close()
+                        abort = getattr(it, "abort", None) or getattr(it, "close", None)
+                        if abort:
+                            abort()
                         break
                     if first is None:
                         first = (time.perf_counter() - t0) * 1000
-                    self._loop.call_soon_threadsafe(
-                        aq.put_nowait, ("chunk", chunk, first))
-                self._loop.call_soon_threadsafe(aq.put_nowait, ("done", None, first or 0))
+                    _put_safe(("chunk", chunk, first))
+                _put_safe(("done", None, first or 0))
             except Exception as e:
-                self._loop.call_soon_threadsafe(aq.put_nowait, ("err", e, 0))
+                _put_safe(("err", e, 0))
 
         gen0 = self._gen
         fut = self._loop.run_in_executor(None, _producer)

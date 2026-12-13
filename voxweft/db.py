@@ -88,7 +88,9 @@ def build(out: Path = SEED) -> None:
     c.executescript(SCHEMA)
     vj = REPO / "samples" / "voices" / "voices.json"
     if vj.exists():
-        for vid, v in json.load(open(vj, encoding="utf-8")).items():
+        with open(vj, encoding="utf-8") as handle:
+            items = json.load(handle)
+        for vid, v in items.items():
             lang, role = vid.split("_", 1)
             c.execute("INSERT INTO voices VALUES (?,?,?,?,?,?,?,?)",
                       (vid, lang, role, v["caption"], v["text"],
@@ -109,23 +111,43 @@ def build(out: Path = SEED) -> None:
 # ── queries the runtime uses ─────────────────────────────────────────────────
 
 def voice_for(lang: str, role: str = "tgt", c: sqlite3.Connection | None = None):
-    c = c or connect()
-    return c.execute("SELECT * FROM voices WHERE lang=? AND role=?", (lang, role)).fetchone()
+    owned = c is None
+    conn = c or connect()
+    try:
+        return conn.execute("SELECT * FROM voices WHERE lang=? AND role=?", (lang, role)).fetchone()
+    finally:
+        if owned:
+            conn.close()
 
 
 def voices(c: sqlite3.Connection | None = None):
-    c = c or connect()
-    return c.execute("SELECT * FROM voices ORDER BY lang, role").fetchall()
+    owned = c is None
+    conn = c or connect()
+    try:
+        return conn.execute("SELECT * FROM voices ORDER BY lang, role").fetchall()
+    finally:
+        if owned:
+            conn.close()
 
 
 def intro_lines(lang: str, c: sqlite3.Connection | None = None) -> list[str]:
-    c = c or connect()
-    return [r["text"] for r in c.execute("SELECT text FROM intro WHERE lang=? ORDER BY idx", (lang,))]
+    owned = c is None
+    conn = c or connect()
+    try:
+        return [r["text"] for r in conn.execute("SELECT text FROM intro WHERE lang=? ORDER BY idx", (lang,))]
+    finally:
+        if owned:
+            conn.close()
 
 
 def showcase(c: sqlite3.Connection | None = None):
-    c = c or connect()
-    return c.execute("SELECT * FROM showcase ORDER BY ord").fetchall()
+    owned = c is None
+    conn = c or connect()
+    try:
+        return conn.execute("SELECT * FROM showcase ORDER BY ord").fetchall()
+    finally:
+        if owned:
+            conn.close()
 
 
 def main(argv=None):

@@ -16,6 +16,8 @@ Restart=always
 RestartSec=3
 TimeoutStopSec=15
 LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target

@@ -42,11 +42,18 @@ const server = https.createServer({ cert: certificate, key: privateKey }, (req, 
 
   upstream.on('error', error => {
     if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end(`VoxWeft HTTPS proxy backend error: ${error.message}\n`);
+    if (!res.writableEnded) res.end(`VoxWeft HTTPS proxy backend error: ${error.message}\n`);
+  });
+
+  req.on('aborted', () => upstream.destroy());
+  res.on('close', () => {
+    if (!res.writableEnded) upstream.destroy();
   });
 
   req.pipe(upstream);
 });
+
+const sanitizeHeaderPart = value => String(value ?? '').replace(/[\r\n]+/g, ' ');
 
 server.on('upgrade', (req, socket, head) => {
   socket.setTimeout(0);
@@ -54,17 +61,21 @@ server.on('upgrade', (req, socket, head) => {
   const upstream = net.connect(backendPort, backendHost, () => {
     const forwarded = [];
     for (const [name, value] of Object.entries(req.headers)) {
+      const cleanName = sanitizeHeaderPart(name).trim();
+      if (!cleanName || /^host$/i.test(cleanName)) continue;
       if (Array.isArray(value)) {
-        for (const item of value) forwarded.push(`${name}: ${item}`);
+        for (const item of value) forwarded.push(`${cleanName}: ${sanitizeHeaderPart(item)}`);
       } else if (value !== undefined) {
-        forwarded.push(`${name}: ${value}`);
+        forwarded.push(`${cleanName}: ${sanitizeHeaderPart(value)}`);
       }
     }
 
+    const method = sanitizeHeaderPart(req.method || 'GET').trim();
+    const url = sanitizeHeaderPart(req.url || '/').trim();
     const request = [
-      `${req.method} ${req.url} HTTP/1.1`,
+      `${method} ${url} HTTP/1.1`,
       `Host: ${backendHost}:${backendPort}`,
-      ...forwarded.filter(line => !/^host:/i.test(line)),
+      ...forwarded,
       'X-Forwarded-Proto: https',
       '',
       '',
@@ -76,12 +87,14 @@ server.on('upgrade', (req, socket, head) => {
     upstream.pipe(socket);
   });
 
-  const fail = error => {
-    socket.destroy(error);
-    upstream.destroy(error);
+  const cleanup = () => {
+    if (!socket.destroyed) socket.destroy();
+    if (!upstream.destroyed) upstream.destroy();
   };
-  socket.on('error', fail);
-  upstream.on('error', fail);
+  socket.on('error', cleanup);
+  upstream.on('error', cleanup);
+  socket.on('close', cleanup);
+  upstream.on('close', cleanup);
 });
 
 server.listen(listenPort, listenHost, () => {

@@ -47,6 +47,8 @@ AX_VOICE_DIR = Path(os.environ.get(
 _VOICE_CACHE: dict[str, dict[str, str | None]] = {}
 _VOICE_CACHE_LOCK = threading.Lock()
 _VOICE_REQUEST_COUNT: dict[str, int] = {}
+_VOICE_CACHE_MAX = 32
+_SAFE_VOICE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
 AX_MODEL_CATALOG = {
@@ -95,27 +97,40 @@ def supported_languages() -> list[str]:
     return sorted(set(_HYMT2_CODES.values()))
 
 
+def _close_response(response) -> None:
+    close = getattr(response, "close", None)
+    if close is not None:
+        try:
+            close()
+        except Exception:
+            pass
+
+
 def _reference_voice(voice: str | None) -> dict[str, str]:
     """Return cached VoxCPM2 clone fields for a VoxWeft voice id."""
     if not voice:
         return {}
-    key = str(voice)
-    with _VOICE_CACHE_LOCK:
-        uses = _VOICE_REQUEST_COUNT[key] = _VOICE_REQUEST_COUNT.get(key, 0) + 1
-        if uses in (20, 50, 100):
-            logging.getLogger("voxweft.ax8860").warning(
-                "reference voice %r has been used %d times; watch board RSS for allocator growth",
-                key, uses)
+    key = str(voice).strip()
+    if not _SAFE_VOICE_ID.fullmatch(key):
+        logging.getLogger("voxweft.ax8860").warning(
+            "ignoring invalid reference voice id %r", key)
+        return {}
     with _VOICE_CACHE_LOCK:
         if key in _VOICE_CACHE:
             cached = _VOICE_CACHE[key]
+            uses = _VOICE_REQUEST_COUNT[key] = _VOICE_REQUEST_COUNT.get(key, 0) + 1
+            if uses in (20, 50, 100):
+                logging.getLogger("voxweft.ax8860").warning(
+                    "reference voice %r has been used %d times; watch board RSS for allocator growth",
+                    key, uses)
             return {k: v for k, v in cached.items() if v is not None} if cached else {}
 
     try:
         manifest = json.loads((AX_VOICE_DIR / "voices.json").read_text(encoding="utf-8"))
         item = manifest[key]
-        wav_path = AX_VOICE_DIR / f"{key}.wav"
-        if not wav_path.is_file():
+        wav_path = (AX_VOICE_DIR / f"{key}.wav").resolve(strict=False)
+        voice_root = AX_VOICE_DIR.resolve(strict=False)
+        if voice_root not in wav_path.parents or not wav_path.is_file():
             raise FileNotFoundError(wav_path)
         audio, sample_rate = sf.read(wav_path, dtype="float32", always_2d=False)
         if audio.ndim != 1:
@@ -135,12 +150,21 @@ def _reference_voice(voice: str | None) -> dict[str, str]:
         if not value["ref_text"]:
             raise ValueError(f"reference voice {key!r} has no transcript")
     except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
-        _VOICE_CACHE[key] = {}
         logging.getLogger("voxweft.ax8860").warning(
             "reference voice %r unavailable; using VoxCPM2 preset (%s)", key, exc)
         return {}
-    _VOICE_CACHE[key] = value
-    return value
+    with _VOICE_CACHE_LOCK:
+        if len(_VOICE_CACHE) >= _VOICE_CACHE_MAX and key not in _VOICE_CACHE:
+            oldest = next(iter(_VOICE_CACHE))
+            _VOICE_CACHE.pop(oldest, None)
+            _VOICE_REQUEST_COUNT.pop(oldest, None)
+        _VOICE_CACHE[key] = value
+        uses = _VOICE_REQUEST_COUNT[key] = _VOICE_REQUEST_COUNT.get(key, 0) + 1
+        if uses in (20, 50, 100):
+            logging.getLogger("voxweft.ax8860").warning(
+                "reference voice %r has been used %d times; watch board RSS for allocator growth",
+                key, uses)
+    return dict(value)
 
 
 def available_voices() -> list[dict[str, object]]:
@@ -287,9 +311,12 @@ class AXHyMT2Translator:
 
     def warmup(self) -> dict:
         response = requests.get(f"{AX_MT_BASE}/models", timeout=min(AX_TIMEOUT, 30))
-        response.raise_for_status()
-        self._model_ready = True
-        return response.json()
+        try:
+            response.raise_for_status()
+            self._model_ready = True
+            return response.json()
+        finally:
+            _close_response(response)
 
     def translate(self, text: str, src_lang: str, tgt_lang: str) -> dict:
         started = time.perf_counter()
@@ -386,6 +413,83 @@ def _open_tts_stream(payload: dict[str, object]) -> requests.Response:
             time.sleep(AX_HTTP_RETRY_DELAY * attempt)
 
 
+class _AXTTSStream:
+    """Abortable iterator over an AX8860 VoxCPM2 streamed PCM response.
+
+    Calling ``abort()`` from another thread shuts down the underlying TCP
+    socket immediately so a blocked ``iter_content()`` returns and the single-slot
+    board TTS server stops synthesizing instead of blocking the next turn.
+    """
+
+    def __init__(self, response: requests.Response, target_bytes: int) -> None:
+        self._response = response
+        self._target_bytes = max(2, int(target_bytes) // 2 * 2)
+        self._it = response.iter_content(chunk_size=self._target_bytes)
+        self._pending = bytearray()
+        self._done = False
+        self._aborted = threading.Event()
+
+    def __iter__(self) -> "_AXTTSStream":
+        return self
+
+    def __next__(self) -> np.ndarray:
+        if self._aborted.is_set():
+            self.close()
+            raise StopIteration
+        target = self._target_bytes
+        try:
+            while len(self._pending) < target and not self._done:
+                if self._aborted.is_set():
+                    self.close()
+                    raise StopIteration
+                try:
+                    chunk = next(self._it)
+                except StopIteration:
+                    self._done = True
+                    break
+                if chunk:
+                    self._pending.extend(chunk)
+        except Exception:
+            self.close()
+            if self._aborted.is_set():
+                raise StopIteration from None
+            raise
+
+        if len(self._pending) >= target:
+            raw = bytes(self._pending[:target])
+            del self._pending[:target]
+            return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        if self._done and len(self._pending) >= 2:
+            even = len(self._pending) // 2 * 2
+            raw = bytes(self._pending[:even])
+            del self._pending[:even]
+            return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        self.close()
+        raise StopIteration
+
+    def abort(self) -> None:
+        self._aborted.set()
+        raw = getattr(self._response, "raw", None)
+        try:
+            fp = getattr(raw, "_fp", None)
+            fp_raw = getattr(fp, "raw", None)
+            sock = getattr(fp_raw, "_sock", None) or getattr(raw, "_connection", None)
+            if sock is not None and hasattr(sock, "sock") and sock.sock is not None:
+                sock.sock.shutdown(2)
+            elif hasattr(sock, "shutdown"):
+                sock.shutdown(2)
+        except Exception:
+            pass
+        if raw is not None:
+            try:
+                raw.close()
+            except Exception:
+                pass
+        _close_response(self._response)
+
+    close = abort
+
+
 def synthesize_stream(text: str, voice: str | None = None) -> Iterator[np.ndarray]:
     """Yield float32 mono chunks from AX8860 VoxCPM2 streamed PCM.
 
@@ -405,29 +509,15 @@ def synthesize_stream(text: str, voice: str | None = None) -> Iterator[np.ndarra
 
     rate = _sample_rate(response)
     if rate != 48000:
-        response.close()
+        _close_response(response)
         raise RuntimeError(f"VoxCPM2 AX server returned unexpected sample rate {rate}")
 
-    target_bytes = AX_TTS_CHUNK_SAMPLES * 2
-    pending = bytearray()
-    try:
-        for chunk in response.iter_content(chunk_size=target_bytes):
-            if not chunk:
-                continue
-            pending.extend(chunk)
-            while len(pending) >= target_bytes:
-                raw = bytes(pending[:target_bytes])
-                del pending[:target_bytes]
-                yield np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-        if len(pending) >= 2:
-            raw = bytes(pending[:len(pending) // 2 * 2])
-            yield np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-    finally:
-        response.close()
+    return _AXTTSStream(response, AX_TTS_CHUNK_SAMPLES * 2)
 
 
 def health() -> dict:
     def one(base: str) -> dict:
+        response = None
         try:
             response = requests.get(f"{base}/models", timeout=3)
             models = []
@@ -439,6 +529,9 @@ def health() -> dict:
             return {"ok": response.ok, "status": response.status_code, "models": models}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+        finally:
+            if response is not None:
+                _close_response(response)
 
     stages = {
         "asr": one(AX_ASR_BASE),
@@ -467,6 +560,7 @@ def health() -> dict:
 
 def board_resources() -> dict:
     """Read one tempmon snapshot for the health/resource panel."""
+    response = None
     try:
         response = requests.get(AX_STATS_URL, timeout=3)
         response.raise_for_status()
@@ -489,3 +583,6 @@ def board_resources() -> dict:
         }
     except Exception as exc:
         return {"available": False, "error": str(exc)}
+    finally:
+        if response is not None:
+            _close_response(response)

@@ -192,6 +192,12 @@ async def _lifespan(app: FastAPI):
 app = FastAPI(title="voxweft runtime", lifespan=_lifespan)
 _engines: dict = {}
 _engines_lock = asyncio.Lock()
+_health_cache: dict = {"expires_at": 0.0, "payload": None}
+_health_lock = asyncio.Lock()
+_HEALTH_CACHE_TTL = float(os.environ.get("VOXWEFT_HEALTH_CACHE_TTL", "2.0"))
+_MAX_AUDIO_FRAME_BYTES = int(os.environ.get("VOXWEFT_MAX_AUDIO_FRAME_BYTES", str(2 * 1024 * 1024)))
+_MAX_TEXT_CHARS = int(os.environ.get("VOXWEFT_MAX_TEXT_CHARS", "20000"))
+_MAX_CANON_PAIRS = int(os.environ.get("VOXWEFT_MAX_CANON_PAIRS", "500"))
 
 
 def _check_api_key(token: str | None) -> bool:
@@ -207,13 +213,28 @@ async def health():
                "translator_loaded": "translator" in _engines}
     if AX_BACKEND:
         from voxweft.runtime import ax8860
-        payload["ax8860"] = await asyncio.to_thread(ax8860.health)
+        now = time.monotonic()
+        if _health_cache["payload"] is not None and now < _health_cache["expires_at"]:
+            payload["ax8860"] = _health_cache["payload"]
+        else:
+            async with _health_lock:
+                now = time.monotonic()
+                if _health_cache["payload"] is not None and now < _health_cache["expires_at"]:
+                    payload["ax8860"] = _health_cache["payload"]
+                else:
+                    snap = await asyncio.to_thread(ax8860.health)
+                    _health_cache["payload"] = snap
+                    _health_cache["expires_at"] = time.monotonic() + _HEALTH_CACHE_TTL
+                    payload["ax8860"] = snap
     return JSONResponse(payload)
 
 
 @app.get("/")
 async def index():
-    return FileResponse(Path(__file__).with_name("ax_web.html"))
+    return FileResponse(
+        Path(__file__).with_name("ax_web.html"),
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 @app.get("/demo/intro")
@@ -229,12 +250,18 @@ async def demo_intro(lang: str = "zh"):
     iso = aliases.get(code, "en")
     if AX_BACKEND and iso in AX_DEMO_INTROS:
         return {"lang": iso, "lines": AX_DEMO_INTROS[iso]}
+    lines: list[str] = []
+    conn = None
     try:
-        lines = voice_db.intro_lines(iso, voice_db.connect(voice_db.SEED))
+        conn = voice_db.connect(voice_db.SEED)
+        lines = voice_db.intro_lines(iso, conn)
+        if not lines:
+            lines = voice_db.intro_lines("en", conn)
     except Exception:
         lines = []
-    if not lines:
-        lines = voice_db.intro_lines("en", voice_db.connect(voice_db.SEED))
+    finally:
+        if conn is not None:
+            conn.close()
     return {"lang": iso, "lines": lines}
 
 
@@ -527,7 +554,7 @@ async def ws_voice_v2(ws: WebSocket, token: str = Query(default="")):
              "hotwords": [], "voice_mode": "default", "orch": None,
              "pending_speech": None, "resume_active": False}
     ptt_active = False
-    frame_buf = b""
+    frame_buf = bytearray()
 
     def _clear_pending_speech() -> None:
         state["pending_speech"] = None
@@ -590,11 +617,17 @@ async def ws_voice_v2(ws: WebSocket, token: str = Query(default="")):
                      "tgt_lang": state["tgt"], "tts_sample_rate": 48000})
 
     async def _feed_bytes(data: bytes):
-        nonlocal frame_buf
-        frame_buf += data
+        if len(data) > _MAX_AUDIO_FRAME_BYTES:
+            await send_json({
+                "type": "error", "stage": "audio",
+                "message": f"audio frame exceeds {_MAX_AUDIO_FRAME_BYTES} bytes limit",
+            })
+            return
+        frame_buf.extend(data)
         orch = state["orch"]
         while len(frame_buf) >= FRAME_BYTES:
-            raw, frame_buf = frame_buf[:FRAME_BYTES], frame_buf[FRAME_BYTES:]
+            raw = bytes(frame_buf[:FRAME_BYTES])
+            del frame_buf[:FRAME_BYTES]
             f32 = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
             # Track peak frame RMS per press: the segmenter's silence rule is
             # per-frame RMS, so this is the only evidence that can answer
@@ -605,9 +638,9 @@ async def ws_voice_v2(ws: WebSocket, token: str = Query(default="")):
             orch.feed(f32)
 
     async def _flush_tail():
-        nonlocal frame_buf
         orch = state["orch"]
-        tail, frame_buf = frame_buf, b""
+        tail = bytes(frame_buf)
+        frame_buf.clear()
         if len(tail) >= 4:
             even = tail[: len(tail) // 2 * 2]
             orch.feed(np.frombuffer(even, dtype=np.int16).astype(np.float32) / 32768.0)
@@ -683,7 +716,7 @@ async def ws_voice_v2(ws: WebSocket, token: str = Query(default="")):
                 # Pressing implies interrupt: the user is about to say the next
                 # thing, so the previous translation need not finish playing.
                 _clear_pending_speech()
-                frame_buf = b""
+                frame_buf.clear()
                 orch = state["orch"]
                 state.update(orphan_frames=0, press_peak_rms=0.0, press_samples=0,
                              press_seq0=orch.committed_count)
@@ -716,12 +749,16 @@ async def ws_voice_v2(ws: WebSocket, token: str = Query(default="")):
             elif mt == "reset":
                 _clear_pending_speech()
                 ptt_active = False
-                frame_buf = b""
+                frame_buf.clear()
                 await state["orch"].interrupt("reset")
                 await send_json({"type": "reset_ack"})
 
             elif mt == "text_input":
                 txt = (obj.get("text") or "").strip()
+                if len(txt) > _MAX_TEXT_CHARS:
+                    await send_json({"type": "error", "stage": "text_input",
+                                     "message": f"文本长度超过 {_MAX_TEXT_CHARS} 字符限制"})
+                    continue
                 if txt and state.get("resume_active"):
                     await send_json({"type": "error", "stage": "text_input",
                                      "message": "语音续跑尚未结束，请先打断或等待完成"})
@@ -778,6 +815,10 @@ async def ws_voice_v2(ws: WebSocket, token: str = Query(default="")):
                 # interrupt() resets the segmenter and would drop audio still
                 # buffered from the same utterance.
                 txt = (obj.get("text") or "").strip()
+                if len(txt) > _MAX_TEXT_CHARS:
+                    await send_json({"type": "error", "stage": "speak",
+                                     "message": f"文本长度超过 {_MAX_TEXT_CHARS} 字符限制"})
+                    continue
                 if txt:
                     _clear_pending_speech()
                     state["orch"].track_side(_speak_text(state["orch"], txt,
@@ -790,9 +831,16 @@ async def ws_voice_v2(ws: WebSocket, token: str = Query(default="")):
                 # voice the wrong sentence with zero latency and no error.
                 from voxweft.runtime.orchestrator import canon_key
                 pairs = obj.get("pairs") or {}
+                if not isinstance(pairs, dict):
+                    pairs = {}
                 orch = state["orch"]
-                orch.canon = {canon_key(k): v for k, v in pairs.items()
-                              if isinstance(k, str) and isinstance(v, str) and v.strip()}
+                new_canon: dict[str, str] = {}
+                for k, v in pairs.items():
+                    if len(new_canon) >= _MAX_CANON_PAIRS:
+                        break
+                    if isinstance(k, str) and isinstance(v, str) and v.strip():
+                        new_canon[canon_key(k)] = v
+                orch.canon = new_canon
                 await send_json({"type": "canon_ack", "accepted": len(orch.canon)})
 
     except WebSocketDisconnect:
